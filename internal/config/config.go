@@ -32,6 +32,8 @@ type Config struct {
 	WebSearch  WebSearchConfig           `json:"web_search"`
 	MCPServers []MCPServerConfig         `json:"mcp_servers"`
 	OTel       OTelConfig                `json:"otel"`
+	Chat       ChatConfig                `json:"chat"`
+	Models     ModelsConfig              `json:"models"`
 
 	mu   sync.RWMutex
 	path string
@@ -41,6 +43,63 @@ type Config struct {
 	// UI's save-config endpoint can write back to disk WITHOUT persisting the
 	// runtime-only augmentation. Not JSON-serialized.
 	mcpAutoAddedNames []string
+}
+
+// ModelsConfig holds gateway-wide model state. Today: a list of
+// model identifiers the user has marked as "deactivated" — those
+// models are blocked from chat.send (returns a friendly error
+// instead of silently loading them) AND, if currently loaded into
+// Ollama's RAM, evicted via a one-shot keep_alive=0 unload at the
+// moment of deactivation. Lives server-side (rather than in
+// localStorage like the v0.1.11 Hide affordance) because it
+// affects agent behavior — every browser must see the same answer
+// to "is model X usable right now?"
+//
+// Names are matched verbatim against the model id used in
+// `provider/model` strings; for the bundled-Ollama path that is
+// the bare Ollama tag (e.g. "aisingapore/Gemma-SEA-LION-v4-27B-IT"
+// or "gemma4:latest"). For cloud providers it is the bare model
+// name without the provider prefix (e.g. "claude-sonnet-4-5").
+type ModelsConfig struct {
+	Deactivated []string `json:"deactivated,omitempty"`
+}
+
+// IsDeactivated reports whether a bare model id is in the
+// deactivated list. Comparison is exact — the caller must strip
+// the provider prefix first via llm.ParseProviderModel.
+func (m ModelsConfig) IsDeactivated(model string) bool {
+	for _, d := range m.Deactivated {
+		if d == model {
+			return true
+		}
+	}
+	return false
+}
+
+// ChatConfig holds web-chat UI feature toggles. Lives in the config
+// (rather than localStorage) so the gateway can decide what the
+// served HTML and the system prompt advertise — keeping the model's
+// view of the UI in sync with what the user actually sees.
+//
+// translateEnabled controls whether the per-response Translate ▾
+// pill renders (and whether the system prompt mentions translation).
+// Default: true. Users who don't translate can flip this off via
+// Settings → Chat to declutter the action toolbar and stop the
+// model from suggesting Translate.
+type ChatConfig struct {
+	TranslateEnabled *bool `json:"translateEnabled,omitempty"`
+}
+
+// TranslateOn returns the effective TranslateEnabled value with the
+// default-true semantics applied: nil pointer (field absent in
+// felix.json5) means "on", because that's how the feature shipped
+// before the toggle existed and we don't want a config migration to
+// silently disable it for upgraders. Explicit false stays false.
+func (c ChatConfig) TranslateOn() bool {
+	if c.TranslateEnabled == nil {
+		return true
+	}
+	return *c.TranslateEnabled
 }
 
 // TelegramConfig enables outbound Telegram messages via the send_message tool's

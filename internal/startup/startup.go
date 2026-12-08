@@ -807,10 +807,24 @@ func StartGateway(configPath, version string, opts ...Options) (*Result, error) 
 		AuthToken:      cfg.Gateway.Auth.Token,
 		MetricsHandler: metrics.Handler(),
 		UIHandler:      gateway.NewUIHandler(cfg, version),
-		ChatHandler:    gateway.NewChatHandler(port),
+		ChatHandler: gateway.NewChatHandler(port, version, func() *config.Config {
+			// Closure rather than a snapshot so config hot-reload (Settings
+			// save) is observed by the next page render — the Chat tab's
+			// Translate toggle takes effect on next refresh, not on
+			// process restart.
+			return cfg
+		}),
 		JobsHandler:    gateway.NewJobsHandler(port),
 		Settings: gateway.NewSettingsHandlers(cfg, toolReg, settingsBootstrap(bootstrapTracker), func(newCfg *config.Config) {
 			wsHandler.UpdateConfig(newCfg)
+			// Force-unload any newly-deactivated models from Ollama RAM
+			// so the user-felt RAM reclaim happens immediately rather
+			// than waiting on Ollama's idle eviction (default 5 min).
+			// Best-effort — failures are logged inside the helper, not
+			// surfaced to the Settings save UI, because the
+			// block-from-use safety net (chat.send pre-flight check)
+			// already made the deactivation effective.
+			go wsHandler.EvictDeactivatedFromOllama(context.Background())
 			slog.Info("config updated via settings page")
 		}),
 		Skills:    skillHandlers,
@@ -820,6 +834,8 @@ func StartGateway(configPath, version string, opts ...Options) (*Result, error) 
 			// rewrites cfg in place) is observed by the re-auth handler.
 			return cfg
 		}),
+		Export:    gateway.NewExportHandlers(sessionStore),
+		Translate: gateway.NewTranslateHandlers(wsHandler),
 		LogBuffer: logBuf,
 	})
 

@@ -351,6 +351,38 @@ main { padding: 2rem 0 4rem; }
 	font-family: "SF Mono", "Fira Code", monospace;
 	font-size: 0.85rem;
 }
+/* Helper line that shows under a field — explains what the field
+   means and gives concrete sample values. Sized small so several
+   fields per row stay scannable. */
+.field-help {
+	margin-top: 0.35rem;
+	font-size: 0.78rem;
+	color: var(--color-text-muted);
+	line-height: 1.4;
+}
+.field-help code {
+	font-family: "SF Mono", "Fira Code", Menlo, monospace;
+	background: var(--color-bg);
+	border: 1px solid var(--color-border);
+	border-radius: 3px;
+	padding: 0 0.25rem;
+	font-size: 0.92em;
+}
+/* Required-but-empty subagent description: red border + softer
+   inline hint. Lights up the moment Subagent is toggled on without
+   a description (live), so the user does not have to wait for a
+   server-side validation error. */
+.subagent-desc-group.required-empty textarea {
+	border-color: #dc2626;
+}
+.subagent-desc-group.required-empty > label::after {
+	content: " — required";
+	color: #dc2626;
+	font-weight: 600;
+}
+.subagent-desc-group.required-empty.flash textarea {
+	box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.18);
+}
 html.dark .form-group input,
 html.dark .form-group select,
 html.dark .form-group textarea { background: #0f172a; }
@@ -526,6 +558,7 @@ html.dark .error-state { background: #450a0a; }
 				<button class="finger-tab" data-tab="gateway">Gateway</button>
 				<button class="finger-tab" data-tab="skills">Skills</button>
 				<button class="finger-tab" data-tab="memory">Memory</button>
+				<button class="finger-tab" data-tab="chat">Chat</button>
 			</div>
 			<div class="finger-panel active" id="panel-agents"></div>
 			<div class="finger-panel" id="panel-providers"></div>
@@ -537,6 +570,7 @@ html.dark .error-state { background: #450a0a; }
 			<div class="finger-panel" id="panel-gateway"></div>
 			<div class="finger-panel" id="panel-skills"></div>
 			<div class="finger-panel" id="panel-memory"></div>
+			<div class="finger-panel" id="panel-chat"></div>
 		</div>
 	</div>
 </div>
@@ -691,7 +725,15 @@ html.dark .error-state { background: #450a0a; }
 				try { initialCfgJSON = JSON.stringify(cfg); } catch (_) {}
 				showStatus('Saved', false);
 			} else {
-				showStatus('Error: ' + (res.data.error || 'unknown'), true);
+				var msg = res.data.error || 'unknown';
+				showStatus('Error: ' + msg, true);
+				// If the validation failure is the subagent-needs-
+				// description case, scroll the user straight to the
+				// missing field and focus it — the error banner sits
+				// at the top of the page, far from the textarea, so
+				// users frequently miss the connection.
+				var aid = parseSubagentDescError(msg);
+				if (aid) focusSubagentDesc(aid);
 			}
 		})
 		.catch(function(err) {
@@ -712,12 +754,26 @@ html.dark .error-state { background: #450a0a; }
 		renderGateway();
 		renderSkills();
 		renderMemory();
+		renderChat();
 	}
 
 	// === Models tab — talks directly to bundled Ollama via providers.local.base_url ===
+	//
+	// SEA-LION entries reference the official aisingapore Ollama tags
+	// (https://ollama.com/aisingapore/...). Once pulled, agents
+	// reference them as local/aisingapore/Llama-SEA-LION-v3.5-8B-R
+	// or similar. Felix splits provider/model on the FIRST slash so
+	// the multi-segment tag is preserved verbatim and routed to the
+	// bundled Ollama supervisor''s OpenAI-compatible endpoint.
 	var CURATED_MODELS = [
 		{name: 'gemma4:latest',     label: 'Gemma 4 (multimodal)',     size: '~9.6 GB', note: 'recommended — vision + general agent'},
 		{name: 'qwen3.5:9b',        label: 'Qwen 3.5 9B',              size: '~5.0 GB', note: 'lighter, text-only'},
+		{name: 'aisingapore/Llama-SEA-LION-v3.5-8B-R',
+			label: 'SEA-LION 8B (Llama, reasoning)',                size: '~4.9 GB',
+			note: 'Southeast Asian languages — Bahasa, Thai, Vietnamese, Tamil, Filipino, Khmer, Lao, Burmese'},
+		{name: 'aisingapore/Gemma-SEA-LION-v4-27B-IT',
+			label: 'SEA-LION 27B (Gemma, instruct)',                size: '~18 GB',
+			note: 'higher quality SEA — needs ~16 GB RAM, runs on a laptop with M-series'},
 		{name: 'nomic-embed-text',  label: 'Nomic Embed Text',         size: '~274 MB', note: 'embeddings — recommended for memory'},
 		{name: 'mxbai-embed-large', label: 'MixedBread Embed Large',   size: '~670 MB', note: 'embeddings — higher quality'}
 	];
@@ -739,6 +795,45 @@ html.dark .error-state { background: #450a0a; }
 		return n.toFixed(1) + ' ' + u[i];
 	}
 
+	// === Server-side Deactivate (v0.1.12) ===
+	//
+	// Replaces the v0.1.11 localStorage Hide. Deactivation is a real
+	// server-side config flag (cfg.models.deactivated) so:
+	//   - All browsers see the same answer to "is model X usable?"
+	//   - chat.send refuses to invoke deactivated models with a clear
+	//     error (the block-from-use safety net)
+	//   - Settings save fires a one-shot Ollama unload so the RAM is
+	//     reclaimed immediately instead of waiting Ollama's 5-min
+	//     idle eviction
+	//
+	// Operates on the same in-memory cfg the Save button persists.
+	// Calling render() re-paints with the new state; the actual
+	// disk write + unload happen when the user clicks Save.
+	function isModelDeactivated(name) {
+		if (!cfg.models || !Array.isArray(cfg.models.deactivated)) return false;
+		return cfg.models.deactivated.indexOf(name) !== -1;
+	}
+	function deactivateModel(name) {
+		if (!cfg.models) cfg.models = {};
+		if (!Array.isArray(cfg.models.deactivated)) cfg.models.deactivated = [];
+		if (cfg.models.deactivated.indexOf(name) === -1) {
+			cfg.models.deactivated.push(name);
+		}
+		renderModels();
+	}
+	function reactivateModel(name) {
+		if (!cfg.models || !Array.isArray(cfg.models.deactivated)) return;
+		cfg.models.deactivated = cfg.models.deactivated.filter(function(n) {
+			return n !== name;
+		});
+		renderModels();
+	}
+	function reactivateAllModels() {
+		if (!cfg.models) return;
+		cfg.models.deactivated = [];
+		renderModels();
+	}
+
 	function renderModels() {
 		var panel = document.getElementById('panel-models');
 		panel.innerHTML = '';
@@ -753,6 +848,8 @@ html.dark .error-state { background: #450a0a; }
 		p.style.cssText = 'color:var(--color-text-muted); font-size:0.85rem; margin:0.25rem 0 1rem 0;';
 		p.textContent = 'Endpoint: ' + ollamaBase();
 		section.appendChild(p);
+
+		var deactList = (cfg.models && Array.isArray(cfg.models.deactivated)) ? cfg.models.deactivated.slice() : [];
 
 		// Installed list
 		var installedHdr = document.createElement('div');
@@ -775,41 +872,61 @@ html.dark .error-state { background: #450a0a; }
 		var grid = document.createElement('div');
 		grid.style.cssText = 'display:grid; grid-template-columns:1fr; gap:0.75rem;';
 		CURATED_MODELS.forEach(function(m) {
-			var card = document.createElement('div');
-			card.style.cssText = 'border:1px solid var(--color-border); border-radius:var(--radius); padding:0.75rem;';
-
-			var top = document.createElement('div');
-			top.style.cssText = 'display:flex; justify-content:space-between; align-items:center; gap:0.5rem;';
-			var info = document.createElement('div');
-			var nameLine = document.createElement('div');
-			nameLine.style.cssText = 'font-weight:600;';
-			nameLine.textContent = m.label + ' (' + m.name + ')';
-			var sub = document.createElement('div');
-			sub.style.cssText = 'color:var(--color-text-muted); font-size:0.8rem;';
-			sub.textContent = m.size + ' • ' + m.note;
-			info.appendChild(nameLine);
-			info.appendChild(sub);
-
-			var btn = document.createElement('button');
-			btn.className = 'btn';
-			btn.dataset.model = m.name;
-			btn.textContent = 'Download';
-			btn.addEventListener('click', function() { startPull(m.name); });
-
-			top.appendChild(info);
-			top.appendChild(btn);
-			card.appendChild(top);
-
-			var prog = document.createElement('div');
-			prog.id = 'pull-progress-' + m.name;
-			prog.style.cssText = 'margin-top:0.5rem; display:none;';
-			prog.innerHTML = '<div style="font-size:0.8rem; color:var(--color-text-muted); margin-bottom:0.25rem;" class="progress-text">Starting…</div>' +
-				'<div style="height:6px; background:var(--color-border); border-radius:3px; overflow:hidden;"><div class="progress-bar" style="height:100%; width:0%; background:var(--color-accent, #3b82f6); transition:width 0.3s;"></div></div>';
-			card.appendChild(prog);
-
-			grid.appendChild(card);
+			grid.appendChild(buildCuratedCard(m));
 		});
 		section.appendChild(grid);
+
+		// Deactivated-models reveal section. Lists every model the
+		// user has marked dormant (curated catalog AND installed)
+		// with a one-click Reactivate. Collapsed by default so it
+		// doesn''t clutter the page when nothing is deactivated.
+		// Note: changes are staged on the in-memory cfg; the actual
+		// disk write + Ollama unload happen on Save.
+		if (deactList.length > 0) {
+			var deactSec = document.createElement('details');
+			deactSec.style.cssText = 'margin-top:1.5rem; border:1px solid var(--color-border); border-radius:var(--radius); padding:0.5rem 0.75rem;';
+			var summary = document.createElement('summary');
+			summary.style.cssText = 'cursor:pointer; font-weight:600; font-size:0.85rem; color:var(--color-text-muted); display:flex; justify-content:space-between; align-items:center; gap:0.5rem;';
+			summary.innerHTML = '<span>Deactivated models (' + deactList.length + ')</span>';
+			var reactAllBtn = document.createElement('button');
+			reactAllBtn.className = 'btn';
+			reactAllBtn.style.cssText = 'padding:0.2rem 0.55rem; font-size:0.75rem;';
+			reactAllBtn.textContent = 'Reactivate all';
+			reactAllBtn.addEventListener('click', function(e) {
+				e.preventDefault();
+				e.stopPropagation();
+				reactivateAllModels();
+			});
+			summary.appendChild(reactAllBtn);
+			deactSec.appendChild(summary);
+
+			var note = document.createElement('div');
+			note.style.cssText = 'margin-top:0.5rem; font-size:0.75rem; color:var(--color-text-muted); line-height:1.5;';
+			note.innerHTML = 'Deactivated models are <strong>blocked from use</strong> — any agent that tries to call one gets a clear error. ' +
+				'On Save, deactivated models are also <strong>evicted from Ollama RAM</strong> immediately so the active model gets the headroom back. ' +
+				'Files stay on disk; Reactivate is a one-click toggle.';
+			deactSec.appendChild(note);
+
+			var list = document.createElement('div');
+			list.style.cssText = 'margin-top:0.6rem; display:flex; flex-direction:column; gap:0.3rem;';
+			deactList.slice().sort().forEach(function(name) {
+				var row = document.createElement('div');
+				row.style.cssText = 'display:flex; justify-content:space-between; align-items:center; gap:0.5rem; padding:0.35rem 0.45rem; background:var(--color-bg); border-radius:var(--radius); font-size:0.8rem;';
+				var nm = document.createElement('span');
+				nm.style.cssText = 'flex:1; min-width:0; word-break:break-all; color:var(--color-text-muted); font-family:"SF Mono", Menlo, monospace;';
+				nm.textContent = name;
+				var reactBtn = document.createElement('button');
+				reactBtn.className = 'btn';
+				reactBtn.style.cssText = 'padding:0.2rem 0.55rem; font-size:0.75rem;';
+				reactBtn.textContent = 'Reactivate';
+				reactBtn.addEventListener('click', function() { reactivateModel(name); });
+				row.appendChild(nm);
+				row.appendChild(reactBtn);
+				list.appendChild(row);
+			});
+			deactSec.appendChild(list);
+			section.appendChild(deactSec);
+		}
 
 		panel.appendChild(section);
 
@@ -817,6 +934,74 @@ html.dark .error-state { background: #450a0a; }
 		refreshBootstrap();
 		// Apply any in-flight pull state in case the user switched tabs and back.
 		Object.keys(pullState).forEach(function(name) { applyPullState(name); });
+	}
+
+	// buildCuratedCard renders one Available-to-download entry.
+	// Deactivated cards render as a dimmed strip with a Reactivate
+	// link; live cards have a Deactivate × in the top-right that
+	// stages the deactivation on cfg.models.deactivated (Save
+	// persists it AND fires the Ollama unload).
+	function buildCuratedCard(m) {
+		var deactivated = isModelDeactivated(m.name);
+		var card = document.createElement('div');
+		card.style.cssText = 'border:1px solid var(--color-border); border-radius:var(--radius); padding:0.75rem; position:relative;' +
+			(deactivated ? ' opacity:0.55; background:repeating-linear-gradient(45deg, transparent, transparent 8px, var(--color-bg) 8px, var(--color-bg) 12px);' : '');
+
+		// Top-right action: Deactivate × on live cards, Reactivate
+		// link on dimmed cards. Stays subtle so it doesn''t compete
+		// with the primary Download CTA.
+		var actBtn = document.createElement('button');
+		actBtn.type = 'button';
+		actBtn.style.cssText = 'position:absolute; top:0.35rem; right:0.4rem; padding:0.15rem 0.5rem; line-height:1; background:transparent; border:1px solid transparent; border-radius:4px; color:var(--color-text-muted); font-size:0.75rem; cursor:pointer;';
+		if (deactivated) {
+			actBtn.textContent = 'Reactivate';
+			actBtn.title = 'Re-enable this model. Save to persist; the next chat.send call will be allowed.';
+			actBtn.setAttribute('aria-label', 'Reactivate ' + m.label);
+			actBtn.addEventListener('click', function() { reactivateModel(m.name); });
+		} else {
+			actBtn.style.width = '22px';
+			actBtn.style.height = '22px';
+			actBtn.style.padding = '0';
+			actBtn.style.fontSize = '1rem';
+			actBtn.textContent = '×';
+			actBtn.title = 'Deactivate (block agents from using it; Save evicts from Ollama RAM if loaded). Not a delete — files stay on disk.';
+			actBtn.setAttribute('aria-label', 'Deactivate ' + m.label);
+			actBtn.addEventListener('click', function() { deactivateModel(m.name); });
+		}
+		actBtn.addEventListener('mouseover', function() { actBtn.style.borderColor = 'var(--color-border)'; actBtn.style.color = 'var(--color-text)'; });
+		actBtn.addEventListener('mouseout',  function() { actBtn.style.borderColor = 'transparent'; actBtn.style.color = 'var(--color-text-muted)'; });
+		card.appendChild(actBtn);
+
+		var top = document.createElement('div');
+		top.style.cssText = 'display:flex; justify-content:space-between; align-items:center; gap:0.5rem; padding-right:1.4rem;';
+		var info = document.createElement('div');
+		var nameLine = document.createElement('div');
+		nameLine.style.cssText = 'font-weight:600;';
+		nameLine.textContent = m.label + ' (' + m.name + ')';
+		var sub = document.createElement('div');
+		sub.style.cssText = 'color:var(--color-text-muted); font-size:0.8rem;';
+		sub.textContent = m.size + ' • ' + m.note;
+		info.appendChild(nameLine);
+		info.appendChild(sub);
+
+		var btn = document.createElement('button');
+		btn.className = 'btn';
+		btn.dataset.model = m.name;
+		btn.textContent = 'Download';
+		btn.addEventListener('click', function() { startPull(m.name); });
+
+		top.appendChild(info);
+		top.appendChild(btn);
+		card.appendChild(top);
+
+		var prog = document.createElement('div');
+		prog.id = 'pull-progress-' + m.name;
+		prog.style.cssText = 'margin-top:0.5rem; display:none;';
+		prog.innerHTML = '<div style="font-size:0.8rem; color:var(--color-text-muted); margin-bottom:0.25rem;" class="progress-text">Starting…</div>' +
+			'<div style="height:6px; background:var(--color-border); border-radius:3px; overflow:hidden;"><div class="progress-bar" style="height:100%; width:0%; background:var(--color-accent, #3b82f6); transition:width 0.3s;"></div></div>';
+		card.appendChild(prog);
+
+		return card;
 	}
 
 	// === First-run bootstrap polling — surface auto-pulls so users see progress ===
@@ -876,21 +1061,48 @@ html.dark .error-state { background: #450a0a; }
 				}
 				box.innerHTML = '';
 				models.forEach(function(m) {
+					var deactivated = isModelDeactivated(m.name);
 					var row = document.createElement('div');
-					row.style.cssText = 'display:flex; justify-content:space-between; align-items:center; gap:0.5rem; padding:0.4rem 0.25rem; border-bottom:1px solid var(--color-border);';
+					row.style.cssText = 'display:flex; justify-content:space-between; align-items:center; gap:0.5rem; padding:0.4rem 0.25rem; border-bottom:1px solid var(--color-border);' +
+						(deactivated ? ' opacity:0.55;' : '');
 					var nm = document.createElement('div');
 					nm.style.cssText = 'flex:1; min-width:0; word-break:break-all;';
-					nm.textContent = m.name;
+					if (deactivated) {
+						nm.innerHTML = escapeHtml(m.name) +
+							' <span style="font-size:0.7rem; padding:0.05rem 0.4rem; background:var(--color-bg); border:1px solid var(--color-border); border-radius:4px; margin-left:0.4rem; vertical-align:middle; color:var(--color-text-muted);">deactivated</span>';
+					} else {
+						nm.textContent = m.name;
+					}
 					var sz = document.createElement('div');
 					sz.style.cssText = 'color:var(--color-text-muted); font-size:0.85rem;';
 					sz.textContent = fmtBytes(m.size);
+
+					// Deactivate / Reactivate toggle. On Save, the
+					// gateway also fires a one-shot Ollama unload for
+					// every freshly-deactivated model so the RAM is
+					// reclaimed immediately.
+					var toggleBtn = document.createElement('button');
+					toggleBtn.className = 'btn';
+					toggleBtn.style.cssText = 'padding:0.25rem 0.6rem; font-size:0.8rem;';
+					if (deactivated) {
+						toggleBtn.textContent = 'Reactivate';
+						toggleBtn.title = 'Re-enable this model. Save to persist; the next chat.send call will be allowed.';
+						toggleBtn.addEventListener('click', function() { reactivateModel(m.name); });
+					} else {
+						toggleBtn.textContent = 'Deactivate';
+						toggleBtn.title = 'Block agents from using it. On Save, also evicts from Ollama RAM if loaded. Not a delete — files stay on disk.';
+						toggleBtn.addEventListener('click', function() { deactivateModel(m.name); });
+					}
+
 					var rm = document.createElement('button');
 					rm.className = 'btn';
 					rm.textContent = 'Remove';
+					rm.title = 'Permanently delete from the bundled Ollama store (frees disk space)';
 					rm.style.cssText = 'padding:0.25rem 0.6rem; font-size:0.8rem;';
 					rm.addEventListener('click', function() { removeInstalledModel(m.name); });
 					row.appendChild(nm);
 					row.appendChild(sz);
+					row.appendChild(toggleBtn);
 					row.appendChild(rm);
 					box.appendChild(row);
 				});
@@ -1027,6 +1239,79 @@ html.dark .error-state { background: #450a0a; }
 	}
 
 	// === Helper: form-group (label above input) ===
+	// updateSubagentDescRequired toggles the "required-empty" highlight
+	// on a single agent's description field based on the live
+	// (subagent && !description) state. Called by the subagent toggle
+	// and by the description input handler so the red border tracks
+	// the user's edits without a save round-trip.
+	function updateSubagentDescRequired(idx) {
+		var a = (cfg.agents && cfg.agents.list && cfg.agents.list[idx]) || null;
+		if (!a) return;
+		var groups = document.querySelectorAll('.subagent-desc-group');
+		for (var i = 0; i < groups.length; i++) {
+			var g = groups[i];
+			if (g.dataset.subagentDescAgentId !== (a.id || '')) continue;
+			var needs = !!a.subagent && !(a.description && String(a.description).trim());
+			g.classList.toggle('required-empty', needs);
+		}
+	}
+
+	// focusSubagentDesc finds the description field for the named
+	// agent, switches to the Agents tab if the user is on a different
+	// one, scrolls it into view, and focuses the textarea. Used after
+	// a save fails with the "subagent=true requires non-empty
+	// description" validation error so the user lands directly on the
+	// field they need to fill in.
+	function focusSubagentDesc(agentId) {
+		try { activateTab('agents'); } catch (_) {}
+		var groups = document.querySelectorAll('.subagent-desc-group');
+		for (var i = 0; i < groups.length; i++) {
+			var g = groups[i];
+			if (g.dataset.subagentDescAgentId !== agentId) continue;
+			g.classList.add('flash');
+			setTimeout(function() { g.classList.remove('flash'); }, 1800);
+			g.scrollIntoView({ behavior: 'smooth', block: 'center' });
+			var ta = g.querySelector('textarea');
+			if (ta) {
+				setTimeout(function() { ta.focus(); }, 250);
+			}
+			return true;
+		}
+		return false;
+	}
+
+	// parseSubagentDescError pulls the agent ID out of the validation
+	// error string the server returns when Subagent is on but
+	// Description is empty. Server format (config.Validate):
+	//   agent "default": subagent=true requires non-empty description
+	function parseSubagentDescError(msg) {
+		if (!msg) return '';
+		var m = /agent\s+"([^"]+)":\s*subagent=true requires non-empty description/.exec(String(msg));
+		return m ? m[1] : '';
+	}
+
+	// addFieldHelp appends a small helper paragraph to a form-group
+	// so the user knows what the field means and what a typical
+	// value looks like. Accepts a string with simple <code>… </code>
+	// HTML for highlighting samples (already escaped at the call
+	// sites).
+	function addFieldHelp(group, html) {
+		if (!group || !html) return;
+		var h = document.createElement('div');
+		h.className = 'field-help';
+		h.innerHTML = html;
+		group.appendChild(h);
+	}
+
+	// setFieldPlaceholder finds the editable input/textarea inside a
+	// form-group and sets placeholder text. No-op for select / toggle
+	// groups that have no placeholder concept.
+	function setFieldPlaceholder(group, placeholder) {
+		if (!group || !placeholder) return;
+		var el = group.querySelector('input, textarea');
+		if (el) el.placeholder = placeholder;
+	}
+
 	function makeField(parent, label, type, value, onChange) {
 		if (type === 'toggle') {
 			return makeToggle(parent, label, value, onChange);
@@ -1648,20 +1933,54 @@ html.dark .error-state { background: #450a0a; }
 				item.appendChild(rm);
 
 				var row1 = makeRow(item);
-				makeField(row1, 'ID', 'text', a.id || '', function(v) { cfg.agents.list[idx].id = v; });
-				makeField(row1, 'Name', 'text', a.name || '', function(v) { cfg.agents.list[idx].name = v; });
+				var idGroup = makeField(row1, 'ID', 'text', a.id || '', function(v) { cfg.agents.list[idx].id = v; });
+				setFieldPlaceholder(idGroup, 'default');
+				addFieldHelp(idGroup,
+					'Stable lowercase identifier — used in URLs, logs, and the Subagents list. ' +
+					'Examples: <code>default</code>, <code>researcher</code>, <code>code-reviewer</code>. Avoid spaces.');
+
+				var nameGroup = makeField(row1, 'Name', 'text', a.name || '', function(v) { cfg.agents.list[idx].name = v; });
+				setFieldPlaceholder(nameGroup, 'Assistant');
+				addFieldHelp(nameGroup,
+					'Human-readable label shown in the agent picker and exports. Examples: ' +
+					'<code>Assistant</code>, <code>Code Reviewer</code>, <code>Research Agent</code>.');
 
 				var row2 = makeRow(item);
-				makeField(row2, 'Model', 'text', a.model || '', function(v) { cfg.agents.list[idx].model = v; });
-				makeField(row2, 'Max Turns', 'number', a.maxTurns || 0, function(v) { cfg.agents.list[idx].maxTurns = v; });
+				var modelGroup = makeField(row2, 'Model', 'text', a.model || '', function(v) { cfg.agents.list[idx].model = v; });
+				setFieldPlaceholder(modelGroup, 'anthropic/claude-sonnet-4-5');
+				addFieldHelp(modelGroup,
+					'<code>provider/model</code>. The provider must be configured in the Providers tab. ' +
+					'The split is on the FIRST slash, so multi-segment tags work. Examples: ' +
+					'<code>anthropic/claude-sonnet-4-5</code>, ' +
+					'<code>openai/gpt-4o</code>, ' +
+					'<code>gemini/gemini-2.0-flash</code>, ' +
+					'<code>local/gemma4:latest</code>, ' +
+					'<code>local/aisingapore/Llama-SEA-LION-v3.5-8B-R</code> (SEA languages, locally), ' +
+					'<code>sealion/aisingapore/Gemma-SEA-LION-v4-27B-IT</code> (SEA languages, cloud API).');
+
+				var maxTurnsGroup = makeField(row2, 'Max Turns', 'number', a.maxTurns || 0, function(v) { cfg.agents.list[idx].maxTurns = v; });
+				setFieldPlaceholder(maxTurnsGroup, '25');
+				addFieldHelp(maxTurnsGroup,
+					'How many tool-use loop iterations before the agent gives up on a single user message. ' +
+					'<code>0</code> uses the default of 25 — leave it unless you know you need more.');
 
 				var row2b = makeRow(item);
-				makeField(row2b, 'Context Window (0 = auto-detect)', 'number', a.contextWindow || 0, function(v) {
+				var ctxGroup = makeField(row2b, 'Context Window (0 = auto-detect)', 'number', a.contextWindow || 0, function(v) {
 					cfg.agents.list[idx].contextWindow = v;
 				});
-				makeField(row2b, 'Fallback Model', 'text', a.fallbackModel || '', function(v) {
+				setFieldPlaceholder(ctxGroup, '0');
+				addFieldHelp(ctxGroup,
+					'Override the auto-detected context window in tokens. ' +
+					'Leave at <code>0</code> unless your provider exposes a non-standard window or you want to clamp ' +
+					'a local model below its limit. Drives compaction and the token chip.');
+
+				var fbGroup = makeField(row2b, 'Fallback Model', 'text', a.fallbackModel || '', function(v) {
 					cfg.agents.list[idx].fallbackModel = v;
 				});
+				setFieldPlaceholder(fbGroup, 'claude-haiku-4-5');
+				addFieldHelp(fbGroup,
+					'Bare model id (no provider prefix) to retry on transient 429 / 5xx errors from the same provider. ' +
+					'Cross-provider fallback is not supported. Leave blank to disable.');
 
 				var row2bb = makeRow(item);
 				makeField(row2bb, 'Reasoning', 'select', {
@@ -1691,26 +2010,61 @@ html.dark .error-state { background: #450a0a; }
 
 				// Subagent group: opt-in flag + the description that the
 				// supervisor task tool shows to its LLM + inheritContext.
-				// Setting Subagent without a description is technically
-				// allowed but the supervisor will show "(no description)"
-				// in the tool spec, which makes routing unreliable.
+				// Description is REQUIRED when subagent=true (server
+				// validation in config.Validate). The toggle handler
+				// re-runs the live-required highlight so the textarea
+				// gets a red border the moment subagent flips on
+				// without a description.
 				var row2c = makeRow(item);
-				makeField(row2c, 'Subagent (callable via task tool)', 'toggle', !!a.subagent, function(v) {
+				var subGroup = makeField(row2c, 'Subagent (callable via task tool)', 'toggle', !!a.subagent, function(v) {
 					cfg.agents.list[idx].subagent = v;
+					updateSubagentDescRequired(idx);
 				});
-				makeField(row2c, 'Inherit Context (subagent sees parent history)', 'toggle', !!a.inheritContext, function(v) {
+				addFieldHelp(subGroup,
+					'When on, parent agents can dispatch work to this agent via the <code>task</code> tool. ' +
+					'Requires a Subagent Description below.');
+				var inhGroup = makeField(row2c, 'Inherit Context (subagent sees parent history)', 'toggle', !!a.inheritContext, function(v) {
 					cfg.agents.list[idx].inheritContext = v;
 				});
+				addFieldHelp(inhGroup,
+					'On: subagent starts with a copy of the parent’s conversation so it can reason over what the ' +
+					'parent already knows. Off (default): subagent starts cold from just the prompt the parent gave it. ' +
+					'Use “on” for read-only explorers; “off” for self-contained tasks like running tests.');
 
-				makeField(item, 'Subagent Description (shown to supervisor; required when Subagent is on)', 'textarea',
+				var descGroup = makeField(item, 'Subagent Description (shown to supervisor; required when Subagent is on)', 'textarea',
 					a.description || '',
-					function(v) { cfg.agents.list[idx].description = v; });
+					function(v) {
+						cfg.agents.list[idx].description = v;
+						updateSubagentDescRequired(idx);
+					});
+				setFieldPlaceholder(descGroup,
+					'Read-only research agent. Use for: searching the codebase, summarising files, answering "where is X defined" questions. Returns a written summary, does not modify files.');
+				addFieldHelp(descGroup,
+					'Shown to the parent agent’s LLM in the <code>task</code> tool spec so it knows when to dispatch ' +
+					'to this subagent. Be specific about <em>what it does</em>, <em>what to use it for</em>, and ' +
+					'<em>what it returns</em>. Examples: ' +
+					'<code>Read-only research agent — searches files and returns a summary.</code> · ' +
+					'<code>Code reviewer — checks a diff for style/security issues, returns inline comments.</code> · ' +
+					'<code>Test runner — executes the test suite for a given path, returns pass/fail + failures.</code>');
+				// Tag the group so the save-error handler can scroll
+				// straight to the missing field, and so the live
+				// required-highlight can find it without walking the
+				// DOM.
+				descGroup.dataset.subagentDescAgentId = a.id || '';
+				descGroup.classList.add('subagent-desc-group');
+				updateSubagentDescRequired(idx);
 
 				makeReadOnlyField(item, 'Sandbox', 'agent-sandbox-' + idx, 'not implemented yet');
 
-				makeField(item, 'System Prompt', 'textarea', a.system_prompt || '', function(v) {
+				var sysGroup = makeField(item, 'System Prompt', 'textarea', a.system_prompt || '', function(v) {
 					cfg.agents.list[idx].system_prompt = v;
 				});
+				setFieldPlaceholder(sysGroup,
+					'You are a careful research assistant. Be concise and direct. When you need to look something up, use your tools.');
+				addFieldHelp(sysGroup,
+					'Inline override of the default identity prompt. Leave blank to use Felix’s built-in identity ' +
+					'(or an <code>IDENTITY.md</code> in the agent workspace). Felix appends its standard ' +
+					'web-chat capabilities section automatically — you don’t need to repeat it here.');
 
 				makeToolsCheckboxes(item, idx, a);
 
@@ -1983,6 +2337,39 @@ html.dark .error-state { background: #450a0a; }
 		});
 	}
 	function escapeAttr(s) { return escapeHtml(s); }
+
+	// === Chat tab — web-chat UI feature toggles ===
+	function renderChat() {
+		var panel = document.getElementById('panel-chat');
+		panel.innerHTML = '';
+		var sec = makeSection(panel, 'Chat UI');
+
+		var help = document.createElement('p');
+		help.style.cssText = 'color:var(--color-text-muted); font-size:0.85rem; margin:0 0 1rem 0;';
+		help.innerHTML = 'Toggle individual web-chat features. Saved preferences ' +
+			'flow through to both the rendered UI (button visibility) and the ' +
+			'agent system prompt (so the model stops suggesting features you have hidden). ' +
+			'Takes effect on the next chat refresh.';
+		sec.appendChild(help);
+
+		if (!cfg.chat) cfg.chat = {};
+		// translateEnabled defaults to true for upgraders who never had
+		// the toggle. Match the Go-side TranslateOn() semantics.
+		var translateOn = (cfg.chat.translateEnabled !== false);
+
+		makeToggle(sec, 'Show Translate ▾ button on responses', translateOn, function(v) {
+			if (!cfg.chat) cfg.chat = {};
+			cfg.chat.translateEnabled = v;
+		});
+
+		var transHelp = document.createElement('div');
+		transHelp.className = 'field-help';
+		transHelp.innerHTML = 'When off: the Translate pill disappears from every response, ' +
+			'and the agent stops mentioning translation in its replies. ' +
+			'<code>POST /api/translate</code> still works for scripts that hit it directly. ' +
+			'Useful if you only chat in one language and want a tighter toolbar.';
+		sec.appendChild(transHelp);
+	}
 
 	// === Memory tab ===
 	var memoryEditing = null; // currently-editing id, or null when in list mode
